@@ -1,0 +1,28 @@
+services:
+  crypto-market-collector:
+    image: ${COLLECTOR_IMAGE:-ghcr.io/zidanlf/crypto-market-collector:latest}
+    container_name: crypto-market-collector
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    mem_limit: 64m
+    memswap_limit: 96m
+    cpus: 0.20
+    oom_score_adj: 500
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+      EXCHANGE_WS_URL: ${EXCHANGE_WS_URL:-wss://ws.okx.com:8443/ws/v5/public}
+      INST_ID: ${INST_ID:-BTC-USDT}
+      FLUSH_INTERVAL_SECS: ${FLUSH_INTERVAL_SECS:-900}
+      OUTPUT_DIR: /tmp/market-batches
+      GCP_PROJECT_ID: ${GCP_PROJECT_ID:-}
+      BQ_DATASET_BRONZE: ${BQ_DATASET_BRONZE:-crypto_dwh_bronze}
+      GOOGLE_APPLICATION_CREDENTIALS: /secrets/${GCP_SA_KEY_FILE:-sa-collector.json}
+    volumes:
+      - ${GCP_CREDENTIALS_DIR:-./credentials}:/secrets:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

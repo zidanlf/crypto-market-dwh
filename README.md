@@ -37,7 +37,8 @@ Exchange Public WS / Bot Logs
 - `infra/terraform/` — BigQuery datasets, Bronze table schemas, least-privilege IAM (`sa-collector`, `sa-dbt`), and optional billing budget alert.
 - `collector-rust/` — Low-memory Rust WebSocket collector (`trades`, `books5`, `tickers`) that aggregates 1s ticks into `.jsonl.gz` micro-batches (plus multi-stage distroless `Dockerfile`).
 - `dbt_project/` — BigQuery dbt project (`staging` -> `marts`) with data quality tests and a 1 GB per-query `maximum_bytes_billed` guard.
-- `.github/workflows/` — CI (`cargo check/clippy`, `terraform fmt/validate`, `dbt parse`) and scheduled daily dbt build (`00:05 WIB` / `17:05 UTC`).
+- `.github/workflows/` — CI (`cargo check/clippy`, `terraform fmt/validate`, `dbt parse`), automated `linux/amd64` Docker image builds to GHCR (`docker_collector.yml`), and scheduled daily dbt builds (`00:05 WIB` / `17:05 UTC`).
+- `docker-compose.yml` & `.env.example` — Pre-configured `e2-micro` deployment using the prebuilt GHCR image with strict RAM/CPU/OOM and log rotation guards.
 
 ## Getting Started
 
@@ -45,7 +46,7 @@ Exchange Public WS / Bot Logs
 
 - A GCP project with **BigQuery API** and **IAM API** enabled
 - [Terraform](https://developer.hashicorp.com/terraform/install) `>= 1.6` and authenticated GCP credentials (`gcloud auth application-default login`)
-- Rust toolchain (for building `collector-rust` locally) or Docker
+- Docker + Docker Compose on the target VM (no Rust toolchain needed on `e2-micro`)
 
 ### 1. Provision GCP Infrastructure
 
@@ -81,7 +82,32 @@ dbt run --profiles-dir .
 dbt test --profiles-dir .
 ```
 
-### 3. Build & Run the Collector
+### 3. Deploy the Collector on `e2-micro` (Prebuilt GHCR Image)
+
+Pushes to `main` touching `collector-rust/` (or manual `workflow_dispatch`) build and push `ghcr.io/zidanlf/crypto-market-collector:latest` (`linux/amd64`) via GitHub Actions, so `e2-micro` never compiles Rust.
+
+On your `e2-micro` VM:
+
+```bash
+cp .env.example .env
+# Edit .env with your GCP_PROJECT_ID and settings
+mkdir -p credentials
+# Copy your sa-collector.json into ./credentials/sa-collector.json (chmod 600)
+
+docker compose pull
+docker compose up -d
+docker compose logs -f
+```
+
+> If your GHCR package is private, run `echo "<GHCR_PAT_READ_PACKAGES>" | docker login ghcr.io -u zidanlf --password-stdin` once on the VM (or set package visibility to Public in GitHub Packages).
+
+To update to a newer build later:
+
+```bash
+docker compose pull && docker compose up -d
+```
+
+For local development without Docker:
 
 ```bash
 cd collector-rust
@@ -95,7 +121,7 @@ INST_ID=BTC-USDT FLUSH_INTERVAL_SECS=900 GCP_PROJECT_ID=<GCP_PROJECT_ID> \
 | `EXCHANGE_WS_URL` | `wss://ws.okx.com:8443/ws/v5/public` | Public WebSocket endpoint |
 | `INST_ID` | `BTC-USDT` | Spot instrument to subscribe |
 | `FLUSH_INTERVAL_SECS` | `900` | Micro-batch flush interval in seconds (min `10`) |
-| `OUTPUT_DIR` | `data/batches` | Local directory for `.jsonl.gz` batches |
+| `OUTPUT_DIR` | `/tmp/market-batches` (Docker) / `data/batches` (local) | Directory for `.jsonl.gz` batches |
 | `GCP_PROJECT_ID` | *(unset)* | Target GCP project ID for BigQuery upload |
 | `BQ_DATASET_BRONZE` | `crypto_dwh_bronze` | Target Bronze dataset |
 

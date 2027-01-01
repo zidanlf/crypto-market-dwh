@@ -1,6 +1,7 @@
 # Secrets & Credentials (NEVER commit)
 .env
 .env.*
+!.env.example
 credentials/
 *.json
 !dbt_project/schemas/*.json
