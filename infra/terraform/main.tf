@@ -11,6 +11,24 @@ locals {
 }
 
 # ═══════════════════════════════════════════════════════════════════════
+#  Required GCP APIs (never disabled on destroy to protect shared projects)
+# ═══════════════════════════════════════════════════════════════════════
+
+resource "google_project_service" "bigquery" {
+  project                    = var.project_id
+  service                    = "bigquery.googleapis.com"
+  disable_dependent_services = false
+  disable_on_destroy         = false
+}
+
+resource "google_project_service" "iam" {
+  project                    = var.project_id
+  service                    = "iam.googleapis.com"
+  disable_dependent_services = false
+  disable_on_destroy         = false
+}
+
+# ═══════════════════════════════════════════════════════════════════════
 #  BigQuery Medallion Datasets (Physical Storage Billing for 3-4x compression)
 # ═══════════════════════════════════════════════════════════════════════
 
@@ -21,6 +39,8 @@ resource "google_bigquery_dataset" "bronze" {
   location              = var.bq_location
   storage_billing_model = "PHYSICAL"
   labels                = merge(local.common_labels, { layer = "bronze" })
+
+  depends_on = [google_project_service.bigquery]
 }
 
 resource "google_bigquery_dataset" "silver" {
@@ -30,6 +50,8 @@ resource "google_bigquery_dataset" "silver" {
   location              = var.bq_location
   storage_billing_model = "PHYSICAL"
   labels                = merge(local.common_labels, { layer = "silver" })
+
+  depends_on = [google_project_service.bigquery]
 }
 
 resource "google_bigquery_dataset" "gold" {
@@ -39,6 +61,8 @@ resource "google_bigquery_dataset" "gold" {
   location              = var.bq_location
   storage_billing_model = "PHYSICAL"
   labels                = merge(local.common_labels, { layer = "gold" })
+
+  depends_on = [google_project_service.bigquery]
 }
 
 # ═══════════════════════════════════════════════════════════════════════

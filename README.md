@@ -44,8 +44,8 @@ Exchange Public WS / Bot Logs
 
 ### Prerequisites
 
-- A GCP project with **BigQuery API** and **IAM API** enabled
-- [Terraform](https://developer.hashicorp.com/terraform/install) `>= 1.6` and authenticated GCP credentials (`gcloud auth application-default login`)
+- A GCP project (dedicated or shared, with Billing enabled for BigQuery incremental `MERGE` support)
+- [Terraform](https://developer.hashicorp.com/terraform/install) `>= 1.6` and authenticated GCP credentials (`gcloud auth application-default login`), or GCP Cloud Shell
 - Docker + Docker Compose on the target VM (no Rust toolchain needed on `e2-micro`)
 
 ### 1. Provision GCP Infrastructure
@@ -57,7 +57,7 @@ terraform plan -var="project_id=<GCP_PROJECT_ID>"
 terraform apply -var="project_id=<GCP_PROJECT_ID>"
 ```
 
-This creates the `bronze`/`silver`/`gold` datasets, Bronze tables, and two service accounts:
+This automatically enables required GCP APIs (`bigquery.googleapis.com`, `iam.googleapis.com` with `disable_on_destroy = false`), creates the `bronze`/`silver`/`gold` datasets and Bronze tables, and provisions two service accounts:
 - `sa-collector` — write access to `bronze`, read-only access to `gold`
 - `sa-dbt` — read-only access to `bronze`, read/write access to `silver` and `gold`
 
@@ -96,7 +96,9 @@ FLUSH_INTERVAL_SECS=900
 EOF
 
 mkdir -p credentials
-# Copy your sa-collector.json into ./credentials/sa-collector.json (chmod 600)
+# Copy your sa-collector.json into ./credentials/sa-collector.json
+# Container runs as distroless nonroot (UID 65532):
+sudo chown 65532:65532 credentials/sa-collector.json && chmod 600 credentials/sa-collector.json
 
 docker compose pull
 docker compose up -d
@@ -116,7 +118,9 @@ For local development without Docker:
 ```bash
 cd collector-rust
 cargo build --release
-INST_ID=BTC-USDT FLUSH_INTERVAL_SECS=900 GCP_PROJECT_ID=<GCP_PROJECT_ID> \
+INST_ID=BTC-USDT FLUSH_INTERVAL_SECS=900 \
+  GCP_PROJECT_ID=<GCP_PROJECT_ID> \
+  GOOGLE_APPLICATION_CREDENTIALS=/path/to/sa-collector.json \
   ./target/release/crypto-market-collector
 ```
 
@@ -125,11 +129,12 @@ INST_ID=BTC-USDT FLUSH_INTERVAL_SECS=900 GCP_PROJECT_ID=<GCP_PROJECT_ID> \
 | `EXCHANGE_WS_URL` | `wss://ws.okx.com:8443/ws/v5/public` | Public WebSocket endpoint |
 | `INST_ID` | `BTC-USDT` | Spot instrument to subscribe |
 | `FLUSH_INTERVAL_SECS` | `900` | Micro-batch flush interval in seconds (min `10`) |
-| `OUTPUT_DIR` | `/tmp/market-batches` (Docker) / `data/batches` (local) | Directory for `.jsonl.gz` batches |
-| `GCP_PROJECT_ID` | *(unset)* | Target GCP project ID for BigQuery upload |
+| `OUTPUT_DIR` | `/tmp/market-batches` (Docker) / `data/batches` (local) | Directory for pending `.jsonl.gz` batches |
+| `GCP_PROJECT_ID` | *(unset)* | Target GCP project ID for BigQuery batch load (if unset, keeps `.jsonl.gz` locally) |
 | `BQ_DATASET_BRONZE` | `crypto_dwh_bronze` | Target Bronze dataset |
+| `GOOGLE_APPLICATION_CREDENTIALS` | *(unset)* | Path to `sa-collector` JSON key (if unset, falls back to GCE Metadata Server) |
 
-> **Note:** BigQuery multipart upload in `collector-rust/src/main.rs` is currently a stub; batches are written locally as `.jsonl.gz`.
+Successfully loaded `.jsonl.gz` files are deleted automatically; failed uploads remain in `OUTPUT_DIR` and are retried on the next flush or restart.
 
 ## Security
 

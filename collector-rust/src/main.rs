@@ -1,10 +1,13 @@
-//! Lean Crypto Public WebSocket Collector (`~15 MB RAM` target for GCP `e2-micro`).
+//! Lean Crypto Public WebSocket Collector (`~15 MB RAM` target).
 //!
 //! Subscribes to `trades`, `books5`, and `tickers`, aggregates events into
 //! 1-second buckets matching `bronze.raw_market_ticks_1s`, compresses micro-batches
-//! as `.jsonl.gz`, and invokes the BigQuery Free Batch Load uploader hook.
+//! as `.jsonl.gz`, and uploads them via BigQuery Free Batch Load.
+
+mod bigquery;
 
 use anyhow::{Context, Result};
+use bigquery::BigQueryUploader;
 use chrono::{DateTime, Utc};
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -13,13 +16,14 @@ use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use tokio::time::{self, Duration};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{error, info, warn};
 
 const DEFAULT_EXCHANGE_WS_URL: &str = "wss://ws.okx.com:8443/ws/v5/public";
+const TICKS_TABLE_ID: &str = "raw_market_ticks_1s";
 
 #[derive(Debug, Clone)]
 struct CollectorConfig {
@@ -141,6 +145,21 @@ async fn main() -> Result<()> {
     fs::create_dir_all(&cfg.output_dir)
         .with_context(|| format!("creating batch output dir {:?}", cfg.output_dir))?;
 
+    let uploader = match &cfg.gcp_project_id {
+        Some(project_id) => Some(BigQueryUploader::new(
+            project_id.clone(),
+            cfg.bq_dataset_bronze.clone(),
+        )?),
+        None => {
+            warn!("GCP_PROJECT_ID unset — batches will be kept locally as .jsonl.gz without BigQuery upload");
+            None
+        }
+    };
+
+    if let Some(bq) = uploader.as_ref() {
+        drain_pending_batches(&cfg, bq).await;
+    }
+
     info!(
         inst_id = %cfg.inst_id,
         flush_interval_secs = cfg.flush_interval_secs,
@@ -151,7 +170,7 @@ async fn main() -> Result<()> {
     let mut attempt: u32 = 0;
     loop {
         attempt = attempt.saturating_add(1);
-        match run_stream(&cfg).await {
+        match run_stream(&cfg, uploader.as_ref()).await {
             Ok(()) => {
                 attempt = 0;
                 warn!("Exchange WebSocket closed cleanly — reconnecting");
@@ -165,7 +184,7 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn run_stream(cfg: &CollectorConfig) -> Result<()> {
+async fn run_stream(cfg: &CollectorConfig, uploader: Option<&BigQueryUploader>) -> Result<()> {
     let (ws_stream, _) = connect_async(&cfg.ws_url)
         .await
         .context("connecting to exchange public WebSocket")?;
@@ -213,7 +232,7 @@ async fn run_stream(cfg: &CollectorConfig) -> Result<()> {
             }
             _ = flush_tick.tick() => {
                 if !batch.is_empty() {
-                    flush_batch(cfg, &mut batch).await?;
+                    flush_batch(cfg, uploader, &mut batch).await?;
                 }
             }
             msg_opt = stream.next() => {
@@ -228,14 +247,14 @@ async fn run_stream(cfg: &CollectorConfig) -> Result<()> {
                     }
                     Some(Ok(Message::Close(_))) | None => {
                         if !batch.is_empty() {
-                            let _ = flush_batch(cfg, &mut batch).await;
+                            let _ = flush_batch(cfg, uploader, &mut batch).await;
                         }
                         return Ok(());
                     }
                     Some(Ok(_)) => {}
                     Some(Err(e)) => {
                         if !batch.is_empty() {
-                            let _ = flush_batch(cfg, &mut batch).await;
+                            let _ = flush_batch(cfg, uploader, &mut batch).await;
                         }
                         return Err(e.into());
                     }
@@ -307,9 +326,13 @@ fn handle_ws_envelope(env: WsEnvelope, acc: &mut SecondAccumulator) {
     }
 }
 
-/// Write buffered 1s rows to a compressed `.jsonl.gz` micro-batch file and invoke
-/// the BigQuery Free Batch Load uploader stub.
-async fn flush_batch(cfg: &CollectorConfig, batch: &mut Vec<TickRow1s>) -> Result<()> {
+/// Write buffered 1s rows to a compressed `.jsonl.gz` micro-batch file and upload
+/// all pending micro-batches to BigQuery via Free Batch Load.
+async fn flush_batch(
+    cfg: &CollectorConfig,
+    uploader: Option<&BigQueryUploader>,
+    batch: &mut Vec<TickRow1s>,
+) -> Result<()> {
     let rows = std::mem::take(batch);
     let count = rows.len();
     let filename = format!(
@@ -327,39 +350,68 @@ async fn flush_batch(cfg: &CollectorConfig, batch: &mut Vec<TickRow1s>) -> Resul
     }
     gz.finish()?;
 
-    upload_jsonl_gz_to_bigquery_stub(cfg, &path, count).await?;
-    Ok(())
-}
-
-/// Stub for BigQuery Free Batch Load (`NEWLINE_DELIMITED_JSON`, gzipped).
-///
-/// Production implementation notes:
-/// 1. Mint an OAuth2 access token from `GOOGLE_APPLICATION_CREDENTIALS` (`sa-collector`).
-/// 2. `POST https://bigquery.googleapis.com/upload/bigquery/v2/projects/{project_id}/jobs?uploadType=multipart`
-///    with `writeDisposition: "WRITE_APPEND"` and `sourceFormat: "NEWLINE_DELIMITED_JSON"`.
-/// 3. Delete the local `.jsonl.gz` file once the load job succeeds to keep `e2-micro` disk clean.
-async fn upload_jsonl_gz_to_bigquery_stub(
-    cfg: &CollectorConfig,
-    path: &Path,
-    row_count: usize,
-) -> Result<()> {
-    match &cfg.gcp_project_id {
-        Some(project_id) => {
+    match uploader {
+        Some(bq) => {
             info!(
-                project_id = %project_id,
-                table = %format!("{}.raw_market_ticks_1s", cfg.bq_dataset_bronze),
                 file = %path.display(),
-                row_count,
-                "BigQuery batch upload stub ready — implement multipart load job here"
+                row_count = count,
+                "Wrote compressed micro-batch, starting BigQuery Free Batch Load"
             );
+            drain_pending_batches(cfg, bq).await;
         }
         None => {
             info!(
                 file = %path.display(),
-                row_count,
-                "GCP_PROJECT_ID unset — saved local compressed micro-batch (.jsonl.gz)"
+                row_count = count,
+                "Saved local compressed micro-batch (.jsonl.gz)"
             );
         }
     }
     Ok(())
+}
+
+/// Uploads all `.jsonl.gz` files in `cfg.output_dir` in chronological order, deleting
+/// each file only after its BigQuery load job finishes without errors.
+async fn drain_pending_batches(cfg: &CollectorConfig, uploader: &BigQueryUploader) {
+    let entries = match fs::read_dir(&cfg.output_dir) {
+        Ok(e) => e,
+        Err(err) => {
+            error!(error = %err, dir = %cfg.output_dir.display(), "Failed reading batch directory");
+            return;
+        }
+    };
+
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("market_ticks_1s_") && n.ends_with(".jsonl.gz"))
+        })
+        .collect();
+    files.sort();
+
+    for path in files {
+        match uploader.load_jsonl_gz(TICKS_TABLE_ID, &path).await {
+            Ok(job_id) => {
+                info!(
+                    job_id = %job_id,
+                    table = %format!("{}.{TICKS_TABLE_ID}", cfg.bq_dataset_bronze),
+                    file = %path.display(),
+                    "BigQuery batch load succeeded"
+                );
+                if let Err(err) = fs::remove_file(&path) {
+                    warn!(error = %err, file = %path.display(), "Uploaded batch but failed removing local file");
+                }
+            }
+            Err(err) => {
+                error!(
+                    error = %err,
+                    file = %path.display(),
+                    "BigQuery batch load failed — keeping local file for retry"
+                );
+                break;
+            }
+        }
+    }
 }

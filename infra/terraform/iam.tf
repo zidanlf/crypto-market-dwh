@@ -6,12 +6,16 @@ resource "google_service_account" "sa_collector" {
   account_id   = "sa-collector"
   display_name = "Crypto DWH Rust Collector (e2-micro)"
   description  = "Loads raw exchange/bot micro-batches into bronze and reads gold calibration table."
+
+  depends_on = [google_project_service.iam]
 }
 
 resource "google_service_account" "sa_dbt" {
   account_id   = "sa-dbt"
   display_name = "Crypto DWH dbt Runner (GitHub Actions)"
   description  = "Reads bronze dataset and builds silver & gold datasets via dbt-bigquery."
+
+  depends_on = [google_project_service.iam]
 }
 
 # Project-level BigQuery Job User (allows running free batch load jobs & SQL queries)
