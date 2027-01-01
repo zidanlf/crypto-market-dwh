@@ -38,7 +38,7 @@ Exchange Public WS / Bot Logs
 - `collector-rust/` — Low-memory Rust WebSocket collector (`trades`, `books5`, `tickers`) that aggregates 1s ticks into `.jsonl.gz` micro-batches (plus multi-stage distroless `Dockerfile`).
 - `dbt_project/` — BigQuery dbt project (`staging` -> `marts`) with data quality tests and a 1 GB per-query `maximum_bytes_billed` guard.
 - `.github/workflows/` — CI (`cargo check/clippy`, `terraform fmt/validate`, `dbt parse`), automated `linux/amd64` Docker image builds to GHCR (`docker_collector.yml`), and scheduled daily dbt builds (`00:05 WIB` / `17:05 UTC`).
-- `docker-compose.yml` & `.env.example` — Pre-configured `e2-micro` deployment using the prebuilt GHCR image with strict RAM/CPU/OOM and log rotation guards.
+- `docker-compose.yml` — Pre-configured `e2-micro` deployment using the prebuilt GHCR image with strict RAM/CPU/OOM and log rotation guards.
 
 ## Getting Started
 
@@ -89,8 +89,12 @@ Pushes to `main` touching `collector-rust/` (or manual `workflow_dispatch`) buil
 On your `e2-micro` VM:
 
 ```bash
-cp .env.example .env
-# Edit .env with your GCP_PROJECT_ID and settings
+cat <<'EOF' > .env
+GCP_PROJECT_ID=<GCP_PROJECT_ID>
+INST_ID=BTC-USDT
+FLUSH_INTERVAL_SECS=900
+EOF
+
 mkdir -p credentials
 # Copy your sa-collector.json into ./credentials/sa-collector.json (chmod 600)
 
