@@ -1,92 +1,107 @@
 # crypto-market-dwh
 
-A crypto market & trading telemetry data warehouse for capturing real-time spot orderflow, auditing trade PnL & fees, and generating adaptive strategy calibration metrics. Built with a **Hybrid Rust + Python/`dbt` + BigQuery + Terraform** architecture optimized to run within GCP and GitHub Actions free tiers (~$0/month).
+Data warehouse for crypto spot market microstructure and trading telemetry built on **Rust**, **BigQuery**, **dbt**, **Terraform**, and **GitHub Actions**.
 
----
+Captures 1-second spot orderflow and trading events into BigQuery (Bronze), transforms and validates them daily with dbt (Silver), and produces PnL audits, regime attribution, and bot calibration metrics (Gold).
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    EX["Exchange Public WS<br/>(trades, books5, tickers)"] --> COL["collector-rust<br/>(GCP e2-micro, ~15 MB RAM)"]
-    BOT["Spot Trading Bot<br/>(JSON logs + trade fills)"] --> COL
-    COL -->|"Batch Load (.jsonl.gz)"| BRZ[("BigQuery Bronze<br/>PHYSICAL + Daily Partition")]
-    GHA["GitHub Actions Cron<br/>(00:05 WIB)"] -->|"dbt run && dbt test"| SLV[("BigQuery Silver<br/>Deduped + 3s Orderflow")]
-    BRZ --> SLV
-    SLV --> GLD[("BigQuery Gold<br/>PnL Audit, Regime, Calibration")]
-    GLD -->|"Looker Studio"| DASH["Analytics Dashboard"]
-    GLD -->|"Slow-Loop Sync"| BOT
-```
-
-### Medallion Layers
-- **Bronze (`crypto_dwh_bronze`)**: `raw_market_ticks_1s`, `raw_market_candles_15m`, `raw_trade_fills`, `raw_bot_events` — daily `DAY` partitioned on `ts`, clustered on `inst_id` / `event_type` / `side`, using `PHYSICAL` storage billing.
-- **Silver (`crypto_dwh_silver`)**: Incremental deduplicated staging models (`stg_market_ticks_1s` with rolling 3-second sell flow, `stg_trade_fills` with WIB dates & USDT-equivalent fees, `stg_bot_events`) with `dbt test` quality guards.
-- **Gold (`crypto_dwh_gold`)**:
-  - `gold_bot_calibration`: 7-day p99 3s orderflow threshold + 30-day median Garman-Klass volatility baseline (hard-clamped for safe slow-loop bot calibration).
-  - `gold_daily_pnl_audit`: Daily WIB maker/taker split, volume, and fee reconciliation from official exchange fills.
-  - `gold_regime_attribution`: Event & shield counts segmented by market regime.
-
----
-
-## Repository Structure
-
 ```text
-crypto-market-dwh/
-├── .github/workflows/
-│   ├── ci.yml                     # cargo check/clippy, terraform fmt/validate, dbt parse
-│   └── dbt_daily.yml              # Daily 00:05 WIB: dbt run && dbt test
-├── infra/terraform/
-│   ├── versions.tf                # Terraform >= 1.6 & Google provider ~> 6.0
-│   ├── variables.tf               # project_id, region, bq_location, budget toggle
-│   ├── main.tf                    # BigQuery datasets (PHYSICAL) + partitioned/clustered bronze tables
-│   ├── iam.tf                     # Least-privilege sa-collector vs sa-dbt
-│   ├── budget.tf                  # Optional $1/month GCP Billing Budget alert
-│   └── outputs.tf
-├── collector-rust/
-│   ├── Cargo.toml
-│   ├── Dockerfile                 # Multi-stage distroless image (~25 MB)
-│   └── src/main.rs                # Lean WS 1s aggregator + gzip micro-batch uploader stub
-├── dbt_project/
-│   ├── dbt_project.yml
-│   ├── profiles.yml
-│   ├── packages.yml
-│   ├── requirements.txt
-│   ├── macros/generate_schema_name.sql
-│   └── models/
-│       ├── staging/               # bronze -> silver
-│       └── marts/                 # silver -> gold
-├── .gitignore
-└── README.md
+Exchange Public WS / Bot Logs
+        │
+        ▼
+  collector-rust ──(.jsonl.gz batch load)──▶ BigQuery Bronze (crypto_dwh_bronze)
+                                                    │
+                                       dbt (GitHub Actions, 00:05 WIB)
+                                                    ▼
+                                             BigQuery Silver (crypto_dwh_silver)
+                                                    │
+                                                    ▼
+                                             BigQuery Gold   (crypto_dwh_gold)
+                                                    │
+                                     ┌──────────────┴──────────────┐
+                                     ▼                             ▼
+                            Analytics / BI                  Bot Calibration Sync
 ```
 
----
+### Data Model (Medallion)
 
-## Quick Start & Deployment
+| Layer | Dataset | Tables / Models | Description |
+| :--- | :--- | :--- | :--- |
+| **Bronze** | `crypto_dwh_bronze` | `raw_market_ticks_1s`, `raw_market_candles_15m`, `raw_trade_fills`, `raw_bot_events` | Daily-partitioned (`DAY` on `ts`), clustered raw tables with `PHYSICAL` storage billing. Provisioned by Terraform. |
+| **Silver** | `crypto_dwh_silver` | `stg_market_ticks_1s`, `stg_trade_fills`, `stg_bot_events` | Incremental deduplicated staging models with rolling 3s sell flow, WIB dates, and USDT-normalized fees. |
+| **Gold** | `crypto_dwh_gold` | `gold_bot_calibration`, `gold_daily_pnl_audit`, `gold_regime_attribution` | 7d p99 orderflow & 30d median Garman-Klass volatility baselines, daily maker/taker PnL audit, and regime event counts. |
 
-### 1. Provision GCP Infrastructure (Terraform)
+## Components
+
+- `infra/terraform/` — BigQuery datasets, Bronze table schemas, least-privilege IAM (`sa-collector`, `sa-dbt`), and optional billing budget alert.
+- `collector-rust/` — Low-memory Rust WebSocket collector (`trades`, `books5`, `tickers`) that aggregates 1s ticks into `.jsonl.gz` micro-batches (plus multi-stage distroless `Dockerfile`).
+- `dbt_project/` — BigQuery dbt project (`staging` -> `marts`) with data quality tests and a 1 GB per-query `maximum_bytes_billed` guard.
+- `.github/workflows/` — CI (`cargo check/clippy`, `terraform fmt/validate`, `dbt parse`) and scheduled daily dbt build (`00:05 WIB` / `17:05 UTC`).
+
+## Getting Started
+
+### Prerequisites
+
+- A GCP project with **BigQuery API** and **IAM API** enabled
+- [Terraform](https://developer.hashicorp.com/terraform/install) `>= 1.6` and authenticated GCP credentials (`gcloud auth application-default login`)
+- Rust toolchain (for building `collector-rust` locally) or Docker
+
+### 1. Provision GCP Infrastructure
+
 ```bash
 cd infra/terraform
 terraform init
-terraform plan -var="project_id=your-gcp-project-id"
-terraform apply -var="project_id=your-gcp-project-id"
+terraform plan -var="project_id=<GCP_PROJECT_ID>"
+terraform apply -var="project_id=<GCP_PROJECT_ID>"
 ```
 
-### 2. Configure GitHub Secrets for Daily `dbt` Cron
-Generate a JSON key for `sa-dbt` (or configure Workload Identity Federation) and add to **GitHub Repo → Settings → Secrets and variables → Actions**:
-- Secret `GCP_PROJECT_ID`: your GCP project ID
-- Secret `GCP_SA_KEY_DBT`: raw JSON key of `sa-dbt`
-- *(Optional Variable)* `BQ_LOCATION`: `asia-southeast2`
-- *(Optional Variable)* `BQ_DATASET_PREFIX`: `crypto_dwh`
+This creates the `bronze`/`silver`/`gold` datasets, Bronze tables, and two service accounts:
+- `sa-collector` — write access to `bronze`, read-only access to `gold`
+- `sa-dbt` — read-only access to `bronze`, read/write access to `silver` and `gold`
 
-### 3. Run the Rust Collector on `e2-micro`
+Optional Terraform variables (`-var` or local `terraform.tfvars`): `region`, `bq_location`, `dataset_prefix`, `enable_budget_alert`, `billing_account_id`, `monthly_budget_amount_usd`.
+
+### 2. Configure Daily `dbt` Pipeline
+
+Create a JSON key for `sa-dbt` (or configure Workload Identity Federation) and add these to **GitHub Repository → Settings → Secrets and variables → Actions**:
+
+- **Secrets:** `GCP_PROJECT_ID`, `GCP_SA_KEY_DBT`
+- **Variables (optional):** `BQ_LOCATION` (default `asia-southeast2`), `BQ_DATASET_PREFIX` (default `crypto_dwh`)
+
+To run `dbt` locally:
+
+```bash
+cd dbt_project
+pip install -r requirements.txt
+export GCP_PROJECT_ID="<GCP_PROJECT_ID>"
+export GOOGLE_APPLICATION_CREDENTIALS="/path/to/sa-dbt.json"
+dbt deps --profiles-dir .
+dbt run --profiles-dir .
+dbt test --profiles-dir .
+```
+
+### 3. Build & Run the Collector
+
 ```bash
 cd collector-rust
 cargo build --release
-INST_ID=BTC-USDT FLUSH_INTERVAL_SECS=900 GCP_PROJECT_ID=your-gcp-project-id \
+INST_ID=BTC-USDT FLUSH_INTERVAL_SECS=900 GCP_PROJECT_ID=<GCP_PROJECT_ID> \
   ./target/release/crypto-market-collector
 ```
 
-### Security Rules
-- **Never commit** GCP service account JSON keys, `.env`, `terraform.tfvars`, or `terraform.tfstate`.
-- `sa-collector` has write access **only** to `bronze` (+ read-only on `gold` for calibration sync).
-- `sa-dbt` has read-only access to `bronze` and read/write on `silver` & `gold`.
+| Environment Variable | Default | Description |
+| :--- | :--- | :--- |
+| `EXCHANGE_WS_URL` | `wss://ws.okx.com:8443/ws/v5/public` | Public WebSocket endpoint |
+| `INST_ID` | `BTC-USDT` | Spot instrument to subscribe |
+| `FLUSH_INTERVAL_SECS` | `900` | Micro-batch flush interval in seconds (min `10`) |
+| `OUTPUT_DIR` | `data/batches` | Local directory for `.jsonl.gz` batches |
+| `GCP_PROJECT_ID` | *(unset)* | Target GCP project ID for BigQuery upload |
+| `BQ_DATASET_BRONZE` | `crypto_dwh_bronze` | Target Bronze dataset |
+
+> **Note:** BigQuery multipart upload in `collector-rust/src/main.rs` is currently a stub; batches are written locally as `.jsonl.gz`.
+
+## Security
+
+- Never commit service account keys (`*.json`), `.env`, `terraform.tfvars`, or `*.tfstate`.
+- Keep `sa-collector` and `sa-dbt` credentials separated according to their least-privilege IAM roles.
