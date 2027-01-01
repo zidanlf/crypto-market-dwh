@@ -1,0 +1,15 @@
+version: 2
+
+sources:
+  - name: bronze
+    description: "Raw exchange market data and trading bot events loaded via BigQuery Free Batch Load."
+    schema: "{{ var('bq_dataset_prefix') }}_bronze"
+    tables:
+      - name: raw_market_ticks_1s
+        description: "1-second sampled spot trades, top-5 book depth, and last price."
+      - name: raw_market_candles_15m
+        description: "Confirmed 15-minute spot OHLCV candles."
+      - name: raw_trade_fills
+        description: "Official exchange trade fills for independent PnL & fee reconciliation."
+      - name: raw_bot_events
+        description: "Structured JSON log events from the spot trading bot."

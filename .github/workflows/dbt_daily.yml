@@ -1,0 +1,36 @@
+name: dbt Daily Medallion Build
+
+on:
+  schedule:
+    # Runs daily at 00:05 WIB (17:05 UTC)
+    - cron: "5 17 * * *"
+  workflow_dispatch:
+
+jobs:
+  dbt-run:
+    name: Run dbt Silver -> Gold & Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dbt_project
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dbt-bigquery
+        run: pip install -r requirements.txt
+      - name: Authenticate GCP Service Account (sa-dbt)
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY_DBT }}
+          create_credentials_file: true
+      - name: Run dbt deps, run, and test
+        env:
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          BQ_LOCATION: ${{ vars.BQ_LOCATION || 'asia-southeast2' }}
+          BQ_DATASET_PREFIX: ${{ vars.BQ_DATASET_PREFIX || 'crypto_dwh' }}
+        run: |
+          dbt deps --profiles-dir .
+          dbt run --profiles-dir .
+          dbt test --profiles-dir .

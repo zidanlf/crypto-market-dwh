@@ -1,0 +1,39 @@
+# Secrets & Credentials (NEVER commit)
+.env
+.env.*
+credentials/
+*.json
+!dbt_project/schemas/*.json
+*.pem
+*.key
+
+# Terraform
+infra/terraform/.terraform/
+infra/terraform/.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+*.tfvars
+crash.log
+override.tf
+override.tf.json
+
+# Rust
+collector-rust/target/
+collector-rust/data/
+*.jsonl
+*.jsonl.gz
+
+# Python / dbt
+.venv/
+venv/
+__pycache__/
+*.pyc
+dbt_project/target/
+dbt_project/dbt_packages/
+dbt_project/logs/
+
+# OS & Editor
+.DS_Store
+.idea/
+.vscode/
+*.swp

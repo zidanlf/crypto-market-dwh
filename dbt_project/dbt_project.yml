@@ -1,0 +1,29 @@
+name: "crypto_market_dwh"
+version: "1.0.0"
+config-version: 2
+
+profile: "crypto_market_dwh"
+
+model-paths: ["models"]
+analysis-paths: ["analyses"]
+test-paths: ["tests"]
+seed-paths: ["seeds"]
+macro-paths: ["macros"]
+snapshot-paths: ["snapshots"]
+
+clean-targets:
+  - "target"
+  - "dbt_packages"
+
+vars:
+  bq_dataset_prefix: "{{ env_var('BQ_DATASET_PREFIX', 'crypto_dwh') }}"
+
+models:
+  crypto_market_dwh:
+    staging:
+      +schema: "{{ var('bq_dataset_prefix') }}_silver"
+      +materialized: incremental
+      +on_schema_change: append_new_columns
+    marts:
+      +schema: "{{ var('bq_dataset_prefix') }}_gold"
+      +materialized: table

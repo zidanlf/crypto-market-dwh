@@ -1,0 +1,36 @@
+version: 2
+
+models:
+  - name: gold_bot_calibration
+    description: "Rolling slow-loop calibration metrics (7d orderflow p99 & 30d HAR-RV baseline) for the spot trading bot."
+    columns:
+      - name: inst_id
+        tests:
+          - not_null
+          - unique
+      - name: orderflow_min_sell_usdt
+        tests:
+          - not_null
+      - name: v3_vol_target_sigma_15m
+        tests:
+          - not_null
+
+  - name: gold_daily_pnl_audit
+    description: "Daily WIB execution volume, maker/taker split, and fee audit from official exchange fills."
+    columns:
+      - name: date_wib
+        tests:
+          - not_null
+      - name: inst_id
+        tests:
+          - not_null
+
+  - name: gold_regime_attribution
+    description: "Daily event & shield counts grouped by V3-Asym regime."
+    columns:
+      - name: date_wib
+        tests:
+          - not_null
+      - name: regime
+        tests:
+          - not_null

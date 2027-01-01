@@ -1,0 +1,14 @@
+crypto_market_dwh:
+  target: prod
+  outputs:
+    prod:
+      type: bigquery
+      method: service-account
+      project: "{{ env_var('GCP_PROJECT_ID') }}"
+      dataset: "{{ env_var('BQ_DATASET_PREFIX', 'crypto_dwh') }}_silver"
+      location: "{{ env_var('BQ_LOCATION', 'asia-southeast2') }}"
+      keyfile: "{{ env_var('GOOGLE_APPLICATION_CREDENTIALS') }}"
+      threads: 4
+      timeout_seconds: 300
+      priority: interactive
+      maximum_bytes_billed: 1000000000 # 1 GB hard guard per query (FinOps)

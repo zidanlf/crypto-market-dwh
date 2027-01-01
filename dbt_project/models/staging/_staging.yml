@@ -1,0 +1,40 @@
+version: 2
+
+models:
+  - name: stg_market_ticks_1s
+    description: "Deduplicated 1-second spot market ticks with 3-second rolling taker sell volume."
+    columns:
+      - name: tick_sk
+        tests:
+          - not_null
+          - unique
+      - name: ts
+        tests:
+          - not_null
+      - name: inst_id
+        tests:
+          - not_null
+
+  - name: stg_trade_fills
+    description: "Deduplicated official exchange trade fills with USDT-equivalent fee calculation."
+    columns:
+      - name: trade_id
+        tests:
+          - not_null
+          - unique
+      - name: side
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['buy', 'sell']
+
+  - name: stg_bot_events
+    description: "Deduplicated spot trading bot operational events."
+    columns:
+      - name: event_sk
+        tests:
+          - not_null
+          - unique
+      - name: event_type
+        tests:
+          - not_null
