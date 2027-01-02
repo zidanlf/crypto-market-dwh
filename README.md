@@ -38,6 +38,7 @@ Exchange Public WS / Bot Logs
 - `collector-rust/` — Low-memory Rust WebSocket collector (`trades`, `books5`, `tickers`) that aggregates 1s ticks into `.jsonl.gz` micro-batches and uploads via BigQuery Free Batch Load.
 - `dbt_project/` — BigQuery dbt project (`staging` -> `marts`) with data quality tests and a 1 GB per-query `maximum_bytes_billed` guard.
 - `docker-compose.yml` — Pre-configured `e2-micro` deployment with strict RAM (`64m`), CPU (`0.20`), read-only rootfs, and log rotation guards.
+- `check_update.sh` — Cron-friendly Git auto-updater with `flock` locking, log capping (`<= 5 MB`), and smart rebuilds via `scripts/build-collector.sh`.
 - `scripts/` — VM-native operational scripts:
   - `scripts/build-collector.sh` — Builds `collector-rust` directly on `e2-micro` with latest-only BuildKit caching and low CPU/I/O priority.
   - `scripts/run-dbt.sh` — Runs `dbt deps`, `dbt run`, and `dbt test` in an isolated `.venv` (safe for daily `cron` via `flock`).
@@ -76,11 +77,8 @@ mkdir -p credentials
 # Place sa-collector.json and sa-dbt.json inside ./credentials/
 
 # Collector container runs as distroless nonroot (UID 65532):
+chmod 600 credentials/sa-collector.json credentials/sa-dbt.json
 sudo chown 65532:65532 credentials/sa-collector.json
-chmod 600 credentials/sa-collector.json
-
-# dbt runs on host as your VM user:
-chmod 600 credentials/sa-dbt.json
 ```
 
 Create `.env` in the repository root:
@@ -127,10 +125,16 @@ Inspect retained cache size and timestamp anytime:
 du -sh /var/cache/docker-build/* && ls -lh /var/cache/docker-build/
 ```
 
-To rebuild and redeploy after pulling code updates:
+To rebuild and redeploy after pulling code updates (or let `check_update.sh` handle it via cron):
 
 ```bash
 git pull && ./scripts/build-collector.sh --up
+```
+
+For automated Git polling via `crontab -e`:
+
+```cron
+*/5 * * * * /path/to/crypto-market-dwh/check_update.sh >> /path/to/crypto-market-dwh/update.log 2>&1
 ```
 
 #### Collector Environment Variables

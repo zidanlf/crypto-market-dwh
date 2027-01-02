@@ -33,6 +33,7 @@ dbt_project/dbt_packages/
 dbt_project/logs/
 
 # OS & Editor
+*.log
 .DS_Store
 .idea/
 .vscode/
