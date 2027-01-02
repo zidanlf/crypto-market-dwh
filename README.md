@@ -1,8 +1,8 @@
 # crypto-market-dwh
 
-Data warehouse for crypto spot market microstructure and trading telemetry built on **Rust**, **BigQuery**, **dbt**, **Terraform**, and **GitHub Actions**.
+Data warehouse for crypto spot market microstructure and trading telemetry built on **Rust**, **BigQuery**, **dbt**, **Terraform**, and **Docker**.
 
-Captures 1-second spot orderflow and trading events into BigQuery (Bronze), transforms and validates them daily with dbt (Silver), and produces PnL audits, regime attribution, and bot calibration metrics (Gold).
+Captures 1-second spot orderflow and trading events into BigQuery (Bronze), transforms and validates them daily with dbt via VM cron (Silver), and produces PnL audits, regime attribution, and bot calibration metrics (Gold).
 
 ## Architecture
 
@@ -12,7 +12,7 @@ Exchange Public WS / Bot Logs
         ▼
   collector-rust ──(.jsonl.gz batch load)──▶ BigQuery Bronze (crypto_dwh_bronze)
                                                     │
-                                       dbt (GitHub Actions, 00:05 WIB)
+                                         dbt (VM Cron, 00:05 WIB)
                                                     ▼
                                              BigQuery Silver (crypto_dwh_silver)
                                                     │
@@ -34,21 +34,25 @@ Exchange Public WS / Bot Logs
 
 ## Components
 
-- `infra/terraform/` — BigQuery datasets, Bronze table schemas, least-privilege IAM (`sa-collector`, `sa-dbt`), and optional billing budget alert.
-- `collector-rust/` — Low-memory Rust WebSocket collector (`trades`, `books5`, `tickers`) that aggregates 1s ticks into `.jsonl.gz` micro-batches (plus multi-stage distroless `Dockerfile`).
+- `infra/terraform/` — BigQuery datasets, Bronze table schemas, least-privilege IAM (`sa-collector`, `sa-dbt`), auto-enabled GCP APIs, and optional billing budget alert.
+- `collector-rust/` — Low-memory Rust WebSocket collector (`trades`, `books5`, `tickers`) that aggregates 1s ticks into `.jsonl.gz` micro-batches and uploads via BigQuery Free Batch Load.
 - `dbt_project/` — BigQuery dbt project (`staging` -> `marts`) with data quality tests and a 1 GB per-query `maximum_bytes_billed` guard.
-- `.github/workflows/` — CI (`cargo check/clippy`, `terraform fmt/validate`, `dbt parse`), automated `linux/amd64` Docker image builds to GHCR (`docker_collector.yml`), and scheduled daily dbt builds (`00:05 WIB` / `17:05 UTC`).
-- `docker-compose.yml` — Pre-configured `e2-micro` deployment using the prebuilt GHCR image with strict RAM/CPU/OOM and log rotation guards.
+- `docker-compose.yml` — Pre-configured `e2-micro` deployment with strict RAM (`64m`), CPU (`0.20`), read-only rootfs, and log rotation guards.
+- `scripts/` — VM-native operational scripts:
+  - `scripts/build-collector.sh` — Builds `collector-rust` directly on `e2-micro` with latest-only BuildKit caching and low CPU/I/O priority.
+  - `scripts/run-dbt.sh` — Runs `dbt deps`, `dbt run`, and `dbt test` in an isolated `.venv` (safe for daily `cron` via `flock`).
 
 ## Getting Started
 
 ### Prerequisites
 
 - A GCP project (dedicated or shared, with Billing enabled for BigQuery incremental `MERGE` support)
-- [Terraform](https://developer.hashicorp.com/terraform/install) `>= 1.6` and authenticated GCP credentials (`gcloud auth application-default login`), or GCP Cloud Shell
-- Docker + Docker Compose on the target VM (no Rust toolchain needed on `e2-micro`)
+- [Terraform](https://developer.hashicorp.com/terraform/install) `>= 1.6` (or GCP Cloud Shell)
+- Target VM (e.g., `e2-micro` with swap enabled) with Docker, Docker Compose, and Python 3 (`python3-venv`)
 
 ### 1. Provision GCP Infrastructure
+
+Run from GCP Cloud Shell (or locally with `gcloud auth application-default login`):
 
 ```bash
 cd infra/terraform
@@ -63,66 +67,73 @@ This automatically enables required GCP APIs (`bigquery.googleapis.com`, `iam.go
 
 Optional Terraform variables (`-var` or local `terraform.tfvars`): `region`, `bq_location`, `dataset_prefix`, `enable_budget_alert`, `billing_account_id`, `monthly_budget_amount_usd`.
 
-### 2. Configure Daily `dbt` Pipeline
+### 2. Configure Credentials & `.env` on the VM
 
-Create a JSON key for `sa-dbt` (or configure Workload Identity Federation) and add these to **GitHub Repository → Settings → Secrets and variables → Actions**:
-
-- **Secrets:** `GCP_PROJECT_ID`, `GCP_SA_KEY_DBT`
-- **Variables (optional):** `BQ_LOCATION` (default `asia-southeast2`), `BQ_DATASET_PREFIX` (default `crypto_dwh`)
-
-To run `dbt` locally:
+Create JSON keys for both service accounts (e.g., via `gcloud iam service-accounts keys create`) and place them in `./credentials/` on the VM:
 
 ```bash
-cd dbt_project
-pip install -r requirements.txt
-export GCP_PROJECT_ID="<GCP_PROJECT_ID>"
-export GOOGLE_APPLICATION_CREDENTIALS="/path/to/sa-dbt.json"
-dbt deps --profiles-dir .
-dbt run --profiles-dir .
-dbt test --profiles-dir .
+mkdir -p credentials
+# Place sa-collector.json and sa-dbt.json inside ./credentials/
+
+# Collector container runs as distroless nonroot (UID 65532):
+sudo chown 65532:65532 credentials/sa-collector.json
+chmod 600 credentials/sa-collector.json
+
+# dbt runs on host as your VM user:
+chmod 600 credentials/sa-dbt.json
 ```
 
-### 3. Deploy the Collector on `e2-micro` (Prebuilt GHCR Image)
-
-Pushes to `main` touching `collector-rust/` (or manual `workflow_dispatch`) build and push `ghcr.io/zidanlf/crypto-market-collector:latest` (`linux/amd64`) via GitHub Actions, so `e2-micro` never compiles Rust.
-
-On your `e2-micro` VM:
+Create `.env` in the repository root:
 
 ```bash
 cat <<'EOF' > .env
 GCP_PROJECT_ID=<GCP_PROJECT_ID>
+BQ_LOCATION=asia-southeast2
+BQ_DATASET_PREFIX=crypto_dwh
 INST_ID=BTC-USDT
 FLUSH_INTERVAL_SECS=900
 EOF
+```
 
-mkdir -p credentials
-# Copy your sa-collector.json into ./credentials/sa-collector.json
-# Container runs as distroless nonroot (UID 65532):
-sudo chown 65532:65532 credentials/sa-collector.json && chmod 600 credentials/sa-collector.json
+### 3. Build & Run the Collector on `e2-micro`
 
-docker compose pull
-docker compose up -d
+Ensure the cache directory exists and is owned by your VM user (once):
+
+```bash
+sudo mkdir -p /var/cache/docker-build && sudo chown "$USER:$USER" /var/cache/docker-build
+```
+
+Build the image and start the container:
+
+```bash
+./scripts/build-collector.sh --up
 docker compose logs -f
 ```
 
-> If your GHCR package is private, run `echo "<GHCR_PAT_READ_PACKAGES>" | docker login ghcr.io -u zidanlf --password-stdin` once on the VM (or set package visibility to Public in GitHub Packages).
+> The first build compiles Rust dependencies from scratch on `e2-micro` and will take several minutes. Subsequent rebuilds reuse the cached dependency layer and finish much faster.
 
-To update to a newer build later:
+#### Build Cache Management (Latest-Only Policy)
+
+`scripts/build-collector.sh` is designed to keep disk and memory clean on `e2-micro`:
+
+1. **External isolated cache:** BuildKit writes full multi-stage layers (`mode=max`, including compiled Cargo dependencies) to `/var/cache/docker-build/crypto-market-collector` (override via `COLLECTOR_CACHE_DIR`).
+2. **Atomic swap (no cache bloat):** Each build reads from the existing cache directory and writes the new cache to `<cache-dir>.new`. Only after a successful build does it delete the old cache and rename `.new` into place—so **only the latest build's cache is ever retained**. If a build fails midway, the previous valid cache remains intact.
+3. **Zero idle overhead:** After every build, internal BuildKit cache and dangling images are pruned, and the `cachebuilder` container is stopped (`0 MB` idle RAM).
+4. **Co-located bot protection:** Builds run with `nice -n 19 ionice -c3`, `CARGO_BUILD_JOBS=1`, and `lto = "thin"` to minimize peak RAM and CPU contention with live trading bots.
+
+Inspect retained cache size and timestamp anytime:
 
 ```bash
-docker compose pull && docker compose up -d
+du -sh /var/cache/docker-build/* && ls -lh /var/cache/docker-build/
 ```
 
-For local development without Docker:
+To rebuild and redeploy after pulling code updates:
 
 ```bash
-cd collector-rust
-cargo build --release
-INST_ID=BTC-USDT FLUSH_INTERVAL_SECS=900 \
-  GCP_PROJECT_ID=<GCP_PROJECT_ID> \
-  GOOGLE_APPLICATION_CREDENTIALS=/path/to/sa-collector.json \
-  ./target/release/crypto-market-collector
+git pull && ./scripts/build-collector.sh --up
 ```
+
+#### Collector Environment Variables
 
 | Environment Variable | Default | Description |
 | :--- | :--- | :--- |
@@ -135,6 +146,33 @@ INST_ID=BTC-USDT FLUSH_INTERVAL_SECS=900 \
 | `GOOGLE_APPLICATION_CREDENTIALS` | *(unset)* | Path to `sa-collector` JSON key (if unset, falls back to GCE Metadata Server) |
 
 Successfully loaded `.jsonl.gz` files are deleted automatically; failed uploads remain in `OUTPUT_DIR` and are retried on the next flush or restart.
+
+### 4. Schedule Daily `dbt` Pipeline (VM Cron)
+
+Run once manually to initialize `.venv`, install `dbt-bigquery`, and verify BigQuery connectivity:
+
+```bash
+./scripts/run-dbt.sh
+```
+
+Then schedule daily execution at **00:05 WIB** via `crontab -e`:
+
+```cron
+# If VM timezone is UTC (check with `date`), 17:05 UTC = 00:05 WIB:
+5 17 * * * /path/to/crypto-market-dwh/scripts/run-dbt.sh >> /tmp/crypto-market-dwh-dbt.log 2>&1
+```
+
+*(If your VM timezone is already `Asia/Jakarta` / WIB, use `5 0 * * *` instead.)*
+
+## Local Validation
+
+```bash
+# Rust collector
+cd collector-rust && cargo check --all-targets && cargo clippy --all-targets -- -D warnings && cargo test
+
+# Terraform
+cd infra/terraform && terraform fmt -check -recursive && terraform validate
+```
 
 ## Security
 

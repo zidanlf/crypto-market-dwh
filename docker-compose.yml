@@ -1,6 +1,6 @@
 services:
   crypto-market-collector:
-    image: ${COLLECTOR_IMAGE:-ghcr.io/zidanlf/crypto-market-collector:latest}
+    image: ${COLLECTOR_IMAGE:-crypto-market-collector:latest}
     container_name: crypto-market-collector
     restart: unless-stopped
     read_only: true

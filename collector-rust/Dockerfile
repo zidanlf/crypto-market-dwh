@@ -1,6 +1,10 @@
 # Multi-stage lean image for e2-micro (~25 MB final image, ~15 MB runtime RAM)
 FROM rust:1-slim-bookworm AS builder
 
+# Limit parallel rustc jobs to keep peak compile RAM low on 1 GB e2-micro VMs
+ARG CARGO_BUILD_JOBS=1
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
+
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src \

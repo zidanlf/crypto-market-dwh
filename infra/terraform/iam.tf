@@ -12,7 +12,7 @@ resource "google_service_account" "sa_collector" {
 
 resource "google_service_account" "sa_dbt" {
   account_id   = "sa-dbt"
-  display_name = "Crypto DWH dbt Runner (GitHub Actions)"
+  display_name = "Crypto DWH dbt Runner"
   description  = "Reads bronze dataset and builds silver & gold datasets via dbt-bigquery."
 
   depends_on = [google_project_service.iam]
